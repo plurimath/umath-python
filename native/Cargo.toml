@@ -1,0 +1,22 @@
+[package]
+publish = false
+name = "umath-native"
+version = "0.1.0"
+edition = "2021"
+license = "BSD-2-Clause"
+
+[lib]
+name = "_umath_native"
+crate-type = ["cdylib"]
+
+[dependencies]
+# The engine with its PyO3 bindings, pinned to the engine revision the
+# wheel ships; bumped with the engine's release train.
+plurimath-umath = { git = "https://github.com/plurimath/umath-rs", rev = "1183cc6dbc43e66c894eb2dc286ed018e551c944", features = ["python-extension"] }
+# The module macro and types this crate names; abi3 keeps one wheel per
+# platform serving every Python >= 3.10 (pyproject's floor).
+pyo3 = { version = "0.29", features = ["extension-module", "abi3-py310"] }
+
+[profile.release]
+codegen-units = 1
+lto = true

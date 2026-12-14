@@ -1,26 +1,39 @@
-"""Shared-PARG raw syntax boundary; typed language models are not provided."""
+"""Shared-PARG raw syntax boundary over the umath-rs engine; typed language models are not provided."""
 from __future__ import annotations
-import ctypes
 from dataclasses import dataclass
-from functools import lru_cache
 from importlib.resources import files
 import json
-from parsanol import PargArtifact, BindingsArtifact, ParseFailed, ParsanolError
+
+try:  # the wheel's PyO3 extension over the umath-rs engine
+    from . import _umath_native
+except ImportError:  # pragma: no cover - a source checkout without a maturin build
+    _umath_native = None
+
+from .errors import ParseError, ModelParseError, ModelRuntimeUnavailable
 from .preprocessor import preprocess
-from .legacy import legacy_tree
-from .errors import ParseError
-from .native_library import raw_library_path
-from .model_bridge import parse_model_json, parse_model_legacy_json, ModelParseError, ModelResourceError, ModelRuntimeUnavailable
 
 __version__ = "0.1.0"
 DECIMAL_ENTRIES = {".": "dot", ",": "comma", "٫": "arabic"}
 
+
+def _engine():
+    if _umath_native is None:
+        raise ModelRuntimeUnavailable(
+            "the native extension is missing; install a platform wheel or build with maturin"
+        )
+    return _umath_native
+
+
 @dataclass(frozen=True)
 class RawParseResult:
-    """Normalized grammar shape and declared bindings, not a typed model.
+    """The engine's raw-tree boundary, not a typed model.
 
-    Slice offsets are UTF-8 byte offsets in ``text`` after preprocessing.
-    ``bindings`` preserves the names and shape of the authoritative artifact.
+    ``shape`` is the legacy raw tree (slice wires with UTF-8 offsets in
+    ``text``, the preprocessed grammar input) the engine finished;
+    ``bindings`` preserves the
+    names and shape of the authoritative artifact's declared binding
+    output. ``label``/``labeled`` are split off the caller input by the
+    package's own label preprocessing.
     """
     source: str
     text: str | None
@@ -33,108 +46,90 @@ class RawParseResult:
 
     @property
     def tree(self):
-        """Legacy raw tree values; native JSON object member order is retained.
+        """Legacy raw tree values; native JSON object member order is retained."""
+        return self.shape
 
-        Lists and slice metadata are preserved. Ruby Hash insertion order
-        cannot be reconstructed from the native JSON wire."""
-        return legacy_tree(self.bindings.get("umath_tree"))
-
-@lru_cache(maxsize=1)
-def _artifacts():
-    assets = files(__package__).joinpath("artifacts")
-    artifact = PargArtifact(assets.joinpath("umath.json").read_text(encoding="utf-8"), library_path=raw_library_path())
-    bindings = BindingsArtifact.from_json(assets.joinpath("umath.bindings.python.json").read_text(encoding="utf-8"), expected_target="python")
-    return artifact, bindings
 
 def artifact_info() -> dict:
-    """Return packaged source pins without requiring a native library."""
+    """Return packaged source pins without requiring the native engine."""
     return json.loads(files(__package__).joinpath("artifacts/source-pins.json").read_text(encoding="utf-8"))
+
 
 def _validate(source, decimal):
     if not isinstance(source, str):
         raise TypeError("input must be a str")
     source.encode("utf-8")
     if "\x00" in source:
-        raise ValueError("input must not contain NUL (C ABI string boundary)")
+        raise ValueError("input must not contain NUL")
     if decimal not in DECIMAL_ENTRIES:
         raise ValueError("unsupported decimal marker; expected '.', ',' or '٫'")
     return DECIMAL_ENTRIES[decimal]
 
-def parse_grammar(text: str, *, decimal: str = ".") -> RawParseResult:
-    """Parse already-normalized grammar input without preprocessing.
 
-    Executes the official Parsanol native runtime and Python bindings. Does
-    not unwrap normalized captures or construct typed language models.
-    """
-    entry = _validate(text, decimal)
-    artifact, declared = _artifacts()
-    try:
-        shape = artifact.parse(text, entry)
-    except ParseFailed as error:
-        raise ParseError(error, text, text, relocate=False) from error
-    bound = declared.apply(artifact.envelope, entry, shape)
-    return RawParseResult(text, text, decimal, entry, shape, bound)
+def _envelope(source, decimal, text):
+    reply = json.loads(_engine().parse_legacy_json(source, decimal))
+    # A refusal envelope carries no text; the preprocessed grammar input
+    # (the engine's boundary) relocates the position into the caller input.
+    if reply.get("ok") is False and isinstance(reply.get("error"), dict):
+        raise ParseError(reply["error"], source, text)
+    return reply
+
 
 def parse_raw(source: str, *, decimal: str = ".") -> RawParseResult:
-    """Preprocess caller input, then parse at the normalized syntax boundary."""
+    """Preprocess caller input, then parse at the raw syntax boundary.
+
+    The engine preprocesses internally; the package's own label split must
+    agree with the engine's preprocessed text, byte for byte.
+    """
     entry = _validate(source, decimal)
     text, label, labeled = preprocess(source)
     if text is None:
         return RawParseResult(source, None, decimal, entry, None, {}, label, labeled)
-    try:
-        result = parse_grammar(text, decimal=decimal)
-    except ParseFailed as error:
-        raise ParseError(error, source, text) from error
-    return RawParseResult(source, text, decimal, entry, result.shape, result.bindings, label, labeled)
+    reply = _envelope(source, decimal, text)
+    if reply.get("text") != text:
+        raise ModelRuntimeUnavailable(
+            "the engine's preprocessed text disagrees with the package's label preprocessing"
+        )
+    return RawParseResult(source, reply["text"], decimal, entry,
+                          reply["legacy_tree"], reply["bound"], label, labeled)
 
-def _deepest_refusal(artifact, entry, text):
-    """Rerun a Parslet refusal with the Deepest failure reporter.
-
-    The source Umath wrapper reports refusals at Ruby's Deepest position, as
-    umath-rs does. Acceptance and tree selection always come from the first
-    pass; this only replaces the refusal wire. Returns None when the rerun
-    does not yield a syntax refusal.
-    """
-    lib = artifact._native.load()
-    if not hasattr(lib, "parsanol_parg_parse_with_reporter"):
-        raise ParsanolError("legacy parsing requires a native engine exposing parsanol_parg_parse_with_reporter")
-    parse = lib.parsanol_parg_parse_with_reporter
-    parse.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint32, ctypes.c_uint32]
-    parse.restype = ctypes.c_void_p
-    pointer = parse(artifact.envelope_text.encode("utf-8"), entry.encode("utf-8"), text.encode("utf-8"), 1, 1)
-    if not pointer:
-        return None
-    try:
-        result = json.loads(ctypes.string_at(pointer).decode("utf-8"))
-    finally:
-        lib.parsanol_parg_free(ctypes.c_void_p(pointer))
-    error = result.get("error") if isinstance(result, dict) and result.get("ok") is False else None
-    if not isinstance(error, dict) or "category" in error or error.get("offset") is None:
-        return None
-    return error
 
 def parse_legacy_raw(source: str, *, decimal: str = ".") -> RawParseResult:
-    """Explicit legacy stage policy with source-aware rejection offsets.
+    """The legacy stage policy's entry point (one engine, one policy now):
+    identical to parse_raw."""
+    return parse_raw(source, decimal=decimal)
 
-    Existing parse_raw/parse_grammar remain native strict. Tree slice offsets
-    refer to preprocessed text; ParseError offsets refer to the caller input.
-    Requires a native engine exposing the explicit compatibility ABI.
-    """
-    entry = _validate(source, decimal)
-    text, label, labeled = preprocess(source)
-    if text is None:
-        return RawParseResult(source, None, decimal, entry, None, {}, label, labeled)
-    artifact, declared = _artifacts()
-    if not callable(getattr(artifact, "parse_with_compatibility", None)):
-        raise ParsanolError("legacy parsing requires a Parsanol Python runtime with explicit parsing compatibility")
-    try:
-        shape = artifact.parse_with_compatibility(text, entry, compatibility="parslet")
-    except ParseFailed as error:
-        deepest = _deepest_refusal(artifact, entry, text)
-        if deepest is not None:
-            error = ParseFailed(deepest)
-        raise ParseError(error, source, text) from error
-    bound = declared.apply(artifact.envelope, entry, shape)
-    return RawParseResult(source, text, decimal, entry, shape, bound, label, labeled)
 
-__all__ = ["parse_legacy_raw", "parse_model_json", "parse_model_legacy_json", "ModelParseError", "ModelResourceError", "ModelRuntimeUnavailable", "parse_raw", "parse_grammar", "artifact_info", "RawParseResult", "ParseFailed", "ParseError", "ParsanolError", "DECIMAL_ENTRIES"]
+def parse_grammar(text: str, *, decimal: str = ".") -> RawParseResult:
+    """Parse already-normalized grammar input through the engine (which
+    still preprocesses it; the boundary agrees with the label split)."""
+    entry = _validate(text, decimal)
+    pre_text, label, labeled = preprocess(text)
+    reply = _envelope(text, decimal, pre_text or text)
+    if pre_text is not None and reply.get("text") != pre_text:
+        raise ModelRuntimeUnavailable(
+            "the engine's preprocessed text disagrees with the package's label preprocessing"
+        )
+    return RawParseResult(text, reply["text"], decimal, entry,
+                          reply["legacy_tree"], reply["bound"], label, labeled)
+
+
+def parse_model_json(source: str, *, decimal: str = ".") -> dict:
+    """Return the typed model as a Python dict through the engine's
+    portable codec."""
+    _validate(source, decimal)
+    text, _label, _labeled = preprocess(source)
+    reply = json.loads(_engine().parse_model_json(source, decimal))
+    if reply.get("ok") is False and isinstance(reply.get("error"), dict):
+        error = reply["error"]
+        if error.get("category") == "model_error":
+            raise ModelParseError(error)
+        raise ParseError(error, source, text or source)
+    if reply.get("ok") is not True or not isinstance(reply.get("model"), dict):
+        raise ModelRuntimeUnavailable("invalid canonical umath model payload")
+    return reply["model"]
+
+
+__all__ = ["parse_legacy_raw", "parse_model_json", "ModelParseError", "ModelRuntimeUnavailable",
+           "parse_raw", "parse_grammar", "artifact_info", "RawParseResult",
+           "ParseError", "DECIMAL_ENTRIES"]

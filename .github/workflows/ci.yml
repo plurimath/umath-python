@@ -1,132 +1,67 @@
-name: Python installed wheels
+name: Python CI
+
 on:
   push:
     branches: [main]
   pull_request:
   workflow_dispatch:
+
 permissions:
   contents: read
+
 concurrency:
   group: python-ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
-env:
-  PLURIMATH_FULL_RAW_CORPUS: "1"
+
 jobs:
-  native:
-    name: Native stage (${{ matrix.os }})
+  rust:
+    name: Rust lint (${{ matrix.check }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        check: [fmt, clippy]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: Check formatting
+        if: matrix.check == 'fmt'
+        run: cargo fmt --all -- --check
+        working-directory: native
+      - name: Clippy the extension
+        if: matrix.check == 'clippy'
+        run: cargo clippy --locked --all-targets -- -D warnings
+        working-directory: native
+
+  test:
+    name: Suite (${{ matrix.os }}, Python ${{ matrix.python }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
+        python: ['3.10', '3.12']
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
       - uses: dtolnay/rust-toolchain@stable
-        with:
-          toolchain: '1.95.0'
-      - name: Install PyYAML with libyaml
-        run: python -m pip install --disable-pip-version-check "--only-binary=:all:" pyyaml==6.0.3
-      - name: Validate native source notice closure and the replay pin checks
-        run: python -m unittest discover -s scripts/tests -v
-      - name: Build the pinned public canonical stage once
-        run: python scripts/ci.py build-native
-      - uses: actions/upload-artifact@v4
-        with:
-          name: native-${{ matrix.os }}
-          include-hidden-files: true
-          path: .native/*
-          if-no-files-found: error
-          retention-days: 3
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: native-evidence-${{ matrix.os }}
-          path: .ci-evidence/*
-          include-hidden-files: true
-          if-no-files-found: warn
-          retention-days: 3
-  installed:
-    name: Installed wheel (${{ matrix.os }}, Python ${{ matrix.python }})
-    needs: native
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest]
-        python: ['3.10', '3.11', '3.12', '3.13', '3.14', '3.15']
-        include:
-          - os: macos-latest
-            python: '3.15'
-          - os: windows-latest
-            python: '3.15'
-    steps:
-      - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python }}
-      - uses: actions/download-artifact@v4
-        with:
-          name: native-${{ matrix.os }}
-          path: .native
-      - name: Install the pinned public Python runtime and build the wheel
-        run: python scripts/ci.py install-wheel
-      - name: Test every repository fixture against the installed wheel
-        run: python scripts/ci.py test-installed
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: evidence-${{ matrix.os }}-${{ matrix.python }}
-          include-hidden-files: true
-          path: .ci-evidence/*
-          if-no-files-found: warn
-          retention-days: 7
-      - uses: actions/upload-artifact@v4
-        with:
-          name: platform-wheel-${{ matrix.os }}-${{ matrix.python }}
-          path: dist/*-py3-none-*.whl
-          if-no-files-found: error
-          retention-days: 7
-  replay:
-    name: Pinned unicode generation replay (${{ matrix.os }})
-    needs: native
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          # The newest Python with PyYAML libyaml wheels on every platform;
-          # the replay reads the generation with CSafeLoader only.
-          python-version: '3.14'
-      - uses: actions/download-artifact@v4
-        with:
-          name: native-${{ matrix.os }}
-          path: .native
-      - name: Install PyYAML with libyaml
-        run: python -m pip install --disable-pip-version-check "--only-binary=:all:" pyyaml==6.0.3
-      - name: Install the pinned public Python runtime and build the wheel
-        run: python scripts/ci.py install-wheel
-      - name: Replay every row of the pinned generation on the installed wheel
-        run: python scripts/corpus_replay.py
-      - name: Check the pin and expected-versus-executed rows with the testsuite validators
-        shell: bash
+      # maturin develop needs a virtualenv: create one in the checkout
+      # (Scripts/python.exe on Windows, bin/python elsewhere).
+      - name: Build and install the extension in place
         run: |
-          ruby .testsuite/scripts/validate-stages.rb .testsuite --pin ci/testsuite-pin.yml
-          ruby .testsuite/scripts/validate-unicode-external.rb .testsuite --generation 5 --executed .ci-evidence/executed-ids.txt
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: replay-evidence-${{ matrix.os }}
-          include-hidden-files: true
-          path: .ci-evidence/*
-          if-no-files-found: warn
-          retention-days: 7
+          python -m venv .venv
+          VENV_PY="$PWD/.venv/bin/python"
+          test -f "$VENV_PY" || VENV_PY="$PWD/.venv/Scripts/python.exe"
+          "$VENV_PY" -m pip install --upgrade pip
+          "$VENV_PY" -m pip install maturin pytest
+          "$VENV_PY" -m maturin develop
+          echo "VENV_PY=$VENV_PY" >> "$GITHUB_ENV"
+        shell: bash
+      - name: Run the suite
+        run: '"$VENV_PY" -m pytest tests -p no:cacheprovider -q'
+        shell: bash
