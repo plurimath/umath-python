@@ -1,95 +1,97 @@
 name: Wheels
 
-# Builds one release wheel per platform from the pinned native core (the
-# same stage ci.yml proves on every push), replays the repository fixtures
-# against the installed wheel, and uploads it as a workflow artifact.
-# Publishing to PyPI is the separate, owner-gated publish.yml.
+# Builds one release wheel per platform from the pinned umath-rs
+# revision (native/Cargo.toml), smokes the installed wheel on the platform
+# that built it, and uploads it as a workflow artifact. Publishing to PyPI
+# is the separate, owner-gated publish.yml. The wheel is a PyO3 extension:
+# maturin compiles the engine into `umath._umath_native`, and the
+# abi3-py310 feature lets one wheel per platform serve every Python >= 3.10.
 
 on:
   workflow_dispatch:
   workflow_call:
   pull_request:
     paths:
+      - 'pyproject.toml'
+      - 'native/**'
+      - 'src/**'
+      - 'tests/**'
       - '.github/workflows/wheels.yml'
-      - '.github/workflows/publish.yml'
 
 permissions:
   contents: read
 
-env:
-  PLURIMATH_FULL_RAW_CORPUS: "1"
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
-  native:
-    name: Native stage (${{ matrix.os }})
+  build:
+    name: Wheel ${{ matrix.dist }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        include:
+          - os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            dist: manylinux-x86_64
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            dist: manylinux-aarch64
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+            manylinux: musllinux_1_2
+            dist: musllinux-aarch64
+            # a musllinux wheel installs on musl Python only
+            smoke: alpine:3.20
+          - os: macos-15
+            target: universal2-apple-darwin
+            rust_targets: aarch64-apple-darwin,x86_64-apple-darwin
+            dist: macos-universal
+          - os: windows-2022
+            target: x86_64-pc-windows-msvc
+            dist: win-amd64
+          - os: windows-11-arm
+            target: aarch64-pc-windows-msvc
+            dist: win-arm64
     steps:
       - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rust_targets || matrix.target }}
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - uses: dtolnay/rust-toolchain@stable
+      - name: Build the wheel
+        uses: PyO3/maturin-action@v1
         with:
-          toolchain: '1.95.0'
-      - name: Install PyYAML with libyaml
-        run: python -m pip install --disable-pip-version-check "--only-binary=:all:" pyyaml==6.0.3
-      - name: Validate native source notice closure and the replay pin checks
-        run: python -m unittest discover -s scripts/tests -v
-      - name: Build the pinned public canonical stage once
-        run: python scripts/ci.py build-native
+          target: ${{ matrix.target }}
+          manylinux: ${{ matrix.manylinux || 'auto' }}
+          args: --release --out dist --find-interpreter
+      - name: Smoke the installed wheel
+        shell: bash
+        run: |
+          wheel=$(ls "$GITHUB_WORKSPACE"/dist/*.whl)
+          if [ -n "${{ matrix.smoke }}" ]; then
+            # a musllinux wheel installs on musl Python only: smoke it in
+            # the alpine arm64 container
+            docker run --rm --platform linux/arm64 \
+              -v "$GITHUB_WORKSPACE":/io -w /io "${{ matrix.smoke }}" sh -c '
+                set -e
+                apk add -q python3 py3-pip py3-pytest
+                PIP_BREAK_SYSTEM_PACKAGES=1 pip3 install -q dist/*.whl
+                cd /tmp
+                PIP_BREAK_SYSTEM_PACKAGES=1 pip3 install -q pytest
+                python3 -m pytest -p no:cacheprovider /io/tests -q
+              '
+            exit $?
+          fi
+          python -m pip install "$wheel" pytest
+          cd "$RUNNER_TEMP"
+          python -m pytest -p no:cacheprovider "$GITHUB_WORKSPACE/tests" -q
       - uses: actions/upload-artifact@v4
         with:
-          name: native-${{ matrix.os }}
-          include-hidden-files: true
-          path: .native/*
-          if-no-files-found: error
-          retention-days: 3
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: native-evidence-${{ matrix.os }}
-          path: .ci-evidence/*
-          include-hidden-files: true
-          if-no-files-found: warn
-          retention-days: 3
-  installed:
-    name: Release wheel (${{ matrix.os }}, Python ${{ matrix.python }})
-    needs: native
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
-        python: ['3.12']
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: ${{ matrix.python }}
-      - uses: actions/download-artifact@v4
-        with:
-          name: native-${{ matrix.os }}
-          path: .native
-      - name: Install the pinned public Python runtime and build the wheel
-        run: python scripts/ci.py install-wheel
-      - name: Test every repository fixture against the installed wheel
-        run: python scripts/ci.py test-installed
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: evidence-${{ matrix.os }}-${{ matrix.python }}
-          include-hidden-files: true
-          path: .ci-evidence/*
-          if-no-files-found: warn
-          retention-days: 7
-      - uses: actions/upload-artifact@v4
-        with:
-          name: wheels-${{ matrix.os }}
-          path: dist/plurimath_umath-*.whl
+          name: wheels-${{ matrix.dist }}
+          path: dist/*.whl
           if-no-files-found: error

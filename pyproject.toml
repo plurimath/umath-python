@@ -1,21 +1,29 @@
 [build-system]
-requires = ["setuptools>=68", "wheel>=0.45"]
-build-backend = "setuptools.build_meta"
+requires = ["maturin>=1.7,<2"]
+build-backend = "maturin"
 
 [project]
 name = "plurimath-umath"
 version = "0.1.0"
-description = "Shared PARG raw syntax runtime for umath"
+description = "Shared PARG raw syntax runtime for umath, bound to the umath-rs engine through PyO3"
 readme = "README.md"
 requires-python = ">=3.10"
-dependencies = ["parsanol>=1.5.9.0,<1.6"]
 license = {text = "BSD-2-Clause"}
+classifiers = [
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Rust",
+  "Topic :: Software Development :: Compilers",
+  "Topic :: Text Processing :: General",
+]
 
-[tool.setuptools]
-license-files = ["LICENSE", "licenses/*"]
+[project.optional-dependencies]
+test = ["pytest"]
 
-[tool.setuptools.packages.find]
-where = ["src"]
+[tool.maturin]
+manifest-path = "native/Cargo.toml"
+module-name = "umath._umath_native"
+python-source = "src"
+python-packages = ["umath"]
 
-[tool.setuptools.package-data]
-umath = ["artifacts/*.json"]
+[tool.pytest.ini_options]
+testpaths = ["tests"]

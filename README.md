@@ -1,6 +1,7 @@
 # umath Python
 
-Local Python runtime for the authoritative umath PARG artifact. Python 3.10+.
+Python runtime for the UnicodeMath grammar: the `umath-rs` engine bound to
+CPython through a PyO3 extension module. Python 3.10+.
 
 ```python
 import umath
@@ -8,103 +9,66 @@ result = umath.parse_raw("x+1")
 print(result.bindings)
 ```
 
-Platform wheels carry one canonical Rust library for both raw parsing and
-model JSON. Native discovery is automatic; environment variables are optional
-overrides. These local candidates require the explicit-context Parsanol source
-revision pinned in `pyproject.toml`. Delivery of that unreleased upstream source
-is still gated; it is not presented as an existing PyPI release.
+Platform wheels carry the compiled extension (`umath._umath_native`); one
+wheel per platform serves every Python >= 3.10 through the abi3 stable API.
+No native discovery, environment override or external library is involved.
+Source builds require Git and a Rust toolchain: `maturin develop` builds and
+installs the extension in the active environment.
 
-Source builds require Git, Cargo/Rust 1.95, and the pinned public native source:
-run `python scripts/ci.py build-native` before building the Python wheel. No
-compiler or global package is installed automatically.
+`parse_raw(source, decimal=".")` splits the label off the caller input,
+parses the formula at the raw syntax boundary and returns a
+`RawParseResult` with source, engine text, the legacy raw tree, the declared
+binding output and the label. The engine preprocesses internally (label
+split and entity encoding); the package's own label preprocessing must agree
+with the engine's preprocessed text byte for byte. Slice leaves retain
+`{offset,length,line,column,value}` wires; offsets are UTF-8 bytes and
+lengths count Unicode characters in the preprocessed grammar input.
+`parse_grammar(text, decimal=".")` names the already-normalized entry point
+and `parse_legacy_raw(source, decimal=".")` the legacy stage policy's — one
+engine, one policy now, so the three answer the same. Decimal markers `.`,
+`,` and `٫` select the shared grammar entry. `ParseError` carries `.error`,
+the engine's refusal envelope: `.byte_offset`/`.char_offset` locate the
+failure in the caller input (relocated through the package's SourceMap, the
+stage Ruby SourceMap's port) and `.grammar_byte_offset`/
+`.grammar_char_offset` in `.grammar_input`, the preprocessed text. The engine
+reports the Ruby producer's position. Invalid arguments raise
+`TypeError`/`ValueError`; a source checkout without a maturin build raises
+`ModelRuntimeUnavailable`.
 
-`parse_raw(source, decimal=".")` preprocesses caller text and returns a
-`RawParseResult` with source, grammar text, shape, declared bindings and label.
-Its `.tree` property inverts the committed normalization wrapper table into
-the legacy raw tree. Slice leaves retain `{offset,length,line,column,value}`
-wires; offsets are UTF-8 bytes and lengths count Unicode characters in grammar input.
-`parse_grammar(text, decimal=".")` consumes already-normalized grammar input.
-Decimal markers `.`, `,` and `٫` select the shared artifact entry.
-`ParseError` extends `ParseFailed`: `.wire` preserves the native failure;
-`.byte_offset`/`.char_offset` locate the failure in caller input and
-`.grammar_byte_offset`/`.grammar_char_offset` locate it in `.grammar_input`.
-`parse_grammar` reports direct grammar positions. Source relocation follows
-the stage SourceMap and fails closed when it cannot reproduce preprocessing. Invalid arguments raise `TypeError`/`ValueError`;
-missing native libraries raise `ParsanolError`.
+This is the raw syntax boundary. There is no `parse` alias claiming Ruby's
+typed model contract, model construction, serializer, or writer parity.
+`artifact_info()` records exact upstream source and engine pins.
 
-This is the raw syntax boundary. Normalization wrappers remain in
-shape/bindings and are inverted by `.tree`. There is no `parse` alias claiming
-Ruby's typed model contract, model construction, serializer, or writer parity.
-AsciiMath uses the legacy dialect only; PMA semantic validation is not exposed.
-`artifact_info()` records exact upstream source and dependency pins.
-
-The bundled parse artifact and declared Python binding artifact are checksum
-verified by Parsanol on load, including binding source pairing on application.
-
-The existing native JSON wire sorts object members, so Python cannot recover
-the Ruby Hash insertion order from that wire. List order and slice metadata
-are retained. This is a known ABI limitation, separate from wrapper inversion.
+The engine's JSON wire retains list order, slice metadata and the raw tree's
+object member order; Ruby Hash insertion order beyond that cannot be
+recovered from any JSON wire.
 
 ## Canonical model JSON
 
-`umath.parse_model_json(source, decimal=".")` returns a Python dict containing
-the JSON emitted by the canonical Rust stage and upstream LutaML codecs. The platform wheel automatically loads its canonical library, which exports
-both model ABI version 1 and the Parsanol raw C ABI. Set `UMATH_MODEL_CDYLIB`
-to override the model library, or `PARSANOL_CDYLIB` to override the raw context.
-Overrides remain explicit and no process-wide environment/default loader is
-changed by autodiscovery.
+`umath.parse_model_json(source, decimal=".")` returns a Python dict
+containing the JSON emitted by the pinned engine's generated LutaML codecs —
+the same portable model the Ruby gem serves.
 
-`ModelParseError.error` preserves the native error payload; native offsets
-refer to preprocessed input and use the native farthest-failure reporter.
-`ModelRuntimeUnavailable` reports a missing library, wrong ABI version, or
-invalid response. Inputs are borrowed for the call and every owned native
-JSON result is freed once, including decoding failures.
-
-This is portable model JSON, not generated Python classes. The upstream
-serializer's empty/nil omission policy is retained; lossless or idempotent
-model serialization is not claimed.
+`ModelParseError.error` preserves the native error payload. This is portable
+model JSON, not generated Python classes. The upstream serializer's
+empty/nil omission policy is retained; lossless or idempotent model
+serialization is not claimed.
 
 ## Verification
 
-CI builds the public Rust task commit pinned in `ci/native-source.json` once
-per Linux, macOS, and Windows platform. That library supplies both ABIs. The
-installed-wheel suite runs all committed model and raw fixtures on Python
-3.10–3.15 on Linux and the latest matrix version on macOS/Windows.
+`ci.yml` builds the extension in place on Linux, macOS and Windows (Python
+3.10 and 3.12) and runs the suite; `wheels.yml` builds one release wheel per
+platform from the engine revision pinned in `native/Cargo.toml`, smokes the
+installed wheel on the platform that built it (inside the musllinux container
+for the musl tier), and uploads it as an artifact. Publishing to PyPI is the
+separate, owner-gated `publish.yml` (trusted publishing).
 
 ```sh
-python scripts/ci.py build-native
-python scripts/ci.py install-wheel
-python scripts/ci.py test-installed
+python -m pip install maturin pytest
+python -m maturin develop
+python -m pytest tests -q
 ```
 
-For an existing compatible platform library, use
-`python scripts/ci.py test-installed --library /absolute/path/to/library`.
-The runner rejects missing native dependencies, source-checkout imports,
-changed fixture digests, and skipped native tests. Full command logs and
-measured results are saved under `.ci-evidence/`. Fixture origins and the two
-known AsciiMath native reporter differences are recorded with the tests.
-
-Native wheels are tagged `py3-none` with their actual platform. Linux builds
-start as `linux_*`, which PyPI does not accept. `scripts/wheel_tags.py` then
-retags them with the manylinux policy that `auditwheel show` measures for the
-bundled library; the library bytes do not change. macOS builds use an
-explicit deployment target and one architecture, not a universal claim. Native source pins, binary hashes, and
-license notices are shipped under `_native/`. The installed-wheel runner
-clears both library overrides and verifies both APIs still work without
-changing Parsanol's default native singleton.
-
-`parse_legacy_raw(source, decimal=".")` exposes the explicit legacy stage policy;
-existing `parse_raw`, `parse_grammar` and model JSON APIs retain native strict
-behavior. Tree slices refer to preprocessed text; public error offsets refer to
-the original caller input, with `grammar_byte_offset` separately available.
-UnicodeMath explicitly selects Parslet execution.
-
-The new policy ABI requires the unreleased Parsanol Python/core candidates.
-Their exact local wheel/source receipts are required for local testing until
-the Python dependency has an approved public source location. This branch does
-not claim that the new dependency is released or publicly resolvable.
-
-Native parser budget aborts remain distinct: raw compatibility calls raise
-`parsanol.NativeResourceError`; model JSON calls raise `ModelResourceError`
-with the native category and depth fields. Codec `model_error` refusals remain
-`ModelParseError`; they are not classified from message text.
+The pinned fixtures (`tests/raw-cases.json`, `tests/legacy-cases.json`,
+`tests/model-cases.json`, `tests/fixtures/`) are upstream producer output;
+their origins are recorded in `tests/fixtures-provenance.json`.
